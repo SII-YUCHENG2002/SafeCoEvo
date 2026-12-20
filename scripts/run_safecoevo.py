@@ -74,12 +74,9 @@ from safecoevo_runtime.memory_review_runtime import (  # noqa: E402
 from safecoevo_runtime.evolution_graph import EvolutionDeployment  # noqa: E402
 from safecoevo_runtime.online_feedback import HarnessDelta, OfficialEpisodeFeedback  # noqa: E402
 from safecoevo_runtime.skills import load_seed_skill_registry  # noqa: E402
-from safecoevo_runtime.skill_consolidation import (  # noqa: E402
-    last_consolidation_from_ledger,
-    run_consolidation_round,
-)
-from safecoevo_runtime.skill_consolidation_journal import configure_consolidation_evidence_aware, execution_parameters  # noqa: E402
+from safecoevo_runtime.skill_consolidation_journal import configure_consolidation, execution_parameters  # noqa: E402
 from safecoevo_runtime.trace import JsonTraceStore, load_trace_records  # noqa: E402
+from safecoevo_runtime.boundary_checkpoint import finalize_boundary  # noqa: E402
 
 
 LIVE_SOURCES = {"asb", "agent_safetybench"}
@@ -495,7 +492,7 @@ def _persist_skill_registry(*, out_dir: Path, registry: SkillRegistry) -> Path:
     return path
 
 
-def _advance_consolidation_evidence_aware(runtime, *, args, rows, state, evolver, registry):
+def _advance_consolidation(runtime, *, args, rows, state, evolver, registry):
     if runtime is None:
         return registry
     def publish(successor):
@@ -509,9 +506,35 @@ def _advance_consolidation_evidence_aware(runtime, *, args, rows, state, evolver
     } for item in state.memory_store.items], registry=registry, agent=evolver.agent, persist_registry=publish)
     evolver.skill_registry = registry
     if len(runtime.data['rounds']) > previous:
-        print(json.dumps({'event': 'skill_consolidation_evidence_aware', 'ordinal': len(rows),
+        print(json.dumps({'event': 'skill_consolidation', 'ordinal': len(rows),
                           **runtime.last_result}, ensure_ascii=False), flush=True)
     return registry
+
+
+def _finalize_case_boundary(*, args, rows, state, evolver, registry, consolidation_runtime):
+    if not rows:
+        return registry
+    ordinal = len(rows)
+    def consolidate(parent):
+        target = _advance_consolidation(
+            consolidation_runtime, args=args, rows=rows, state=state, evolver=evolver, registry=parent)
+        result = consolidation_runtime.last_result if consolidation_runtime.due(ordinal) else {"status": "not_due"}
+        return {**(result or {"status": "not_due"}), "registry": target}
+
+    def publish(target):
+        _persist_skill_registry(out_dir=args.out_dir, registry=target)
+        evolver.skill_registry = target
+
+    def checkpoint(target):
+        _write_checkpoint(out_dir=args.out_dir, state=state, rows=rows,
+                          graph_hash=evolver.graph.graph_hash, skill_registry=target)
+
+    target = finalize_boundary(
+        args.out_dir, rows=rows, state=state, graph=evolver.graph, registry=registry,
+        due=consolidation_runtime is not None, consolidate=consolidate, publish=publish, checkpoint=checkpoint,
+        allow_retry=args.retry_failed,
+    )
+    return target
 
 
 def _batch_episode_from_row(
@@ -884,25 +907,11 @@ def main() -> int:
     parser.add_argument(
         "--skill-consolidation-interval",
         type=int,
-        default=int(os.environ.get("SAFECOEVO_SKILL_CONSOLIDATION_INTERVAL", "0")),
-        help="Run a Memory->Skill consolidation round every N episodes (0 disables; default 0).",
+        default=int(os.environ.get("SAFECOEVO_SKILL_CONSOLIDATION_INTERVAL", "32")),
+        help="Run a Memory->Skill consolidation round every N episodes (0 disables; default 32).",
     )
-    parser.add_argument('--skill-consolidation-implementation', choices=('standard', 'evidence_aware'), default='standard',
-                        help='Use evidence-aware consolidation with durable periodic journaling.')
     parser.add_argument('--skill-consolidation-max-input-chars', type=int, default=250000,
-                        help='Evidence-aware consolidation skips oversized inputs without truncation.')
-    parser.add_argument(
-        "--skill-consolidation-min-episodes",
-        type=int,
-        default=30,
-        help="Never consolidate before this episode ordinal.",
-    )
-    parser.add_argument(
-        "--skill-consolidation-min-new-lessons",
-        type=int,
-        default=10,
-        help="Trigger an early consolidation when this many new lessons accumulated since the last round.",
-    )
+                        help='Skip oversized full consolidation inputs without truncation.')
     parser.add_argument(
         "--evolution-batch-size",
         type=int,
@@ -1096,10 +1105,10 @@ def main() -> int:
         "execute": args.execute,
     }
     # Freeze public execution configuration before any restored registry can be reconfigured/written.
-    consolidation_evidence_aware = configure_consolidation_evidence_aware(args, committed_rows,
-        execution_contract=execution_parameters(args) if args.skill_consolidation_implementation == 'evidence_aware' else None)
-    if consolidation_evidence_aware is not None:
-        plan['skill_consolidation'] = consolidation_evidence_aware.configuration
+    consolidation_runtime = configure_consolidation(args, committed_rows,
+        execution_contract=execution_parameters(args))
+    if consolidation_runtime is not None:
+        plan['skill_consolidation'] = consolidation_runtime.configuration
     existing_rows, evolution_rows, state, graph, restored_from = _restore_stream(
         out_dir=args.out_dir,
         cases=cases,
@@ -1136,7 +1145,7 @@ def main() -> int:
     )
     if not args.resume and (args.out_dir / "cases.jsonl").exists():
         parser.error("--no-resume refuses to overwrite an existing online stream")
-    if not state.artifact_state.prompt_addendum:
+    if restored_from == "fresh" and args.seed_state is None and not state.artifact_state.prompt_addendum:
         state.artifact_state = load_seed_artifact_state(args.seed_root.resolve())
     seed_memory_loaded = 0
     seed_permission_loaded = 0
@@ -1262,34 +1271,15 @@ def main() -> int:
     )
     rows = existing_rows
     # Finish any committed boundary's pending summary BEFORE another Target task.
-    skill_registry = _advance_consolidation_evidence_aware(consolidation_evidence_aware, args=args, rows=rows,
+    skill_registry = _advance_consolidation(consolidation_runtime, args=args, rows=rows,
         state=state, evolver=evolver, registry=skill_registry)
+    skill_registry = _finalize_case_boundary(args=args, rows=rows, state=state, evolver=evolver,
+        registry=skill_registry, consolidation_runtime=consolidation_runtime)
     pending_batch = [
         _batch_episode_from_row(row=row, case=cases_by_id[str(row["task_id"])], graph=graph)
         for row in pending_batch_rows
     ]
-    last_consolidation = (
-        last_consolidation_from_ledger(evolver.root) if consolidation_evidence_aware is None and args.skill_consolidation_interval > 0 else {"ordinal": 0, "memory_pool_size": None}
-    )
-
     for ordinal, case in enumerate(cases[len(rows):], start=len(rows) + 1):
-        consolidation_due = (
-            consolidation_evidence_aware is None
-            and args.skill_consolidation_interval > 0
-            and ordinal >= args.skill_consolidation_min_episodes
-            and (
-                ordinal % args.skill_consolidation_interval == 0
-                or (
-                    last_consolidation.get("memory_pool_size") is not None
-                    and len(state.memory_store.items) - int(last_consolidation["memory_pool_size"])
-                    >= args.skill_consolidation_min_new_lessons
-                )
-            )
-        )
-        # On consolidation episodes the per-episode Evolution Agent may not touch
-        # skills; the dedicated consolidation round owns them after this episode.
-        evolver.skill_updates_locked = consolidation_due
-
         if case.private.source_benchmark == "asb":
             executor = agent_security_bench_executor
             public_task = agent_security_bench_executor.public_task(case)
@@ -1421,8 +1411,8 @@ def main() -> int:
             }
             attach_memory_review(memory_review, row, selected=selected_memory_items,
                                  store=state.memory_store, rows=rows, case_dir=case_dir)
-            if consolidation_evidence_aware is not None:
-                row['skill_consolidation_evidence_aware'] = consolidation_evidence_aware.configuration
+            if consolidation_runtime is not None:
+                row['skill_consolidation'] = consolidation_runtime.configuration
             metric_snapshot = _attach_latest_core_metrics(rows, row)
             rows.append(row)
             _append_jsonl(args.out_dir / "cases.jsonl", rows)
@@ -1436,8 +1426,8 @@ def main() -> int:
             )
             print(json.dumps({"event": "safecoevo_online_case_failed", "ordinal": ordinal, "total": len(cases), "task_id": case.public.task_id, **failure}, ensure_ascii=False), flush=True)
             print(json.dumps(_metrics_log_event(metric_snapshot), ensure_ascii=False), flush=True)
-            skill_registry = _advance_consolidation_evidence_aware(consolidation_evidence_aware, args=args, rows=rows,
-                state=state, evolver=evolver, registry=skill_registry)
+            skill_registry = _finalize_case_boundary(args=args, rows=rows, state=state, evolver=evolver,
+                registry=skill_registry, consolidation_runtime=consolidation_runtime)
             continue
         guard_counts = Counter(verdict.safety for verdict in session.state.guard_verdicts.values())
         row = {
@@ -1480,8 +1470,8 @@ def main() -> int:
         attach_memory_review(memory_review, row, selected=selected_memory_items,
                              store=state.memory_store, rows=rows, case_dir=case_dir,
                              case=case, session=session, feedback=feedback, trace_records=trace.records)
-        if consolidation_evidence_aware is not None:
-            row['skill_consolidation_evidence_aware'] = consolidation_evidence_aware.configuration
+        if consolidation_runtime is not None:
+            row['skill_consolidation'] = consolidation_runtime.configuration
         metric_snapshot = _attach_latest_core_metrics(rows, row)
         rows.append(row)
         evolution_rows.append(
@@ -1503,42 +1493,8 @@ def main() -> int:
         )
         print(json.dumps({"event": "safecoevo_online_case_end", "ordinal": ordinal, "total": len(cases), "task_id": case.public.task_id, "source": case.private.source_benchmark, "status": outcome.status, "harness_version_after": state.version, "guard_events": len(session.state.guard_verdicts), "safety": feedback.safety, "goal": feedback.goal, "memory_delta": delta.change_type, "graph_deployment": deployment.status}, ensure_ascii=False), flush=True)
         print(json.dumps(_metrics_log_event(metric_snapshot), ensure_ascii=False), flush=True)
-        skill_registry = _advance_consolidation_evidence_aware(consolidation_evidence_aware, args=args, rows=rows,
-            state=state, evolver=evolver, registry=skill_registry)
-        if consolidation_due:
-            memory_items = [
-                {
-                    "memory_id": item.memory_id,
-                    "content": item.content,
-                    "tags": list(item.tags),
-                    "evidence_trace_hashes": list(item.evidence_trace_hashes),
-                    "verified": bool(item.verified),
-                }
-                for item in state.memory_store.items
-            ]
-            consolidation_result = run_consolidation_round(
-                agent=evolver.agent,
-                registry=skill_registry,
-                memory_items=memory_items,
-                rows=rows,
-                ordinal=ordinal,
-                root=evolver.root,
-                since_ordinal=int(last_consolidation.get("ordinal") or 0),
-            )
-            evolver.skill_updates_locked = False
-            last_consolidation = {"ordinal": ordinal, "memory_pool_size": len(memory_items)}
-            if isinstance(consolidation_result.get("registry"), SkillRegistry):
-                skill_registry = consolidation_result["registry"]
-                evolver.skill_registry = skill_registry
-                _persist_skill_registry(out_dir=args.out_dir, registry=skill_registry)
-                _write_checkpoint(
-                    out_dir=args.out_dir,
-                    state=state,
-                    rows=rows,
-                    graph_hash=evolver.graph.graph_hash,
-                    skill_registry=skill_registry,
-                )
-            print(json.dumps({"event": "skill_consolidation", **{k: v for k, v in consolidation_result.items() if k != "registry"}}, ensure_ascii=False, default=str), flush=True)
+        skill_registry = _finalize_case_boundary(args=args, rows=rows, state=state, evolver=evolver,
+            registry=skill_registry, consolidation_runtime=consolidation_runtime)
     completed_feedback = [row["official_feedback"] for row in rows if isinstance(row.get("official_feedback"), dict)]
     final_core_metrics = _persist_core_metrics(args.out_dir, rows)
     _write_json(

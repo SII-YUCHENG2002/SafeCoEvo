@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -225,8 +225,10 @@ def validate_artifact_patch(patch: dict[str, Any]) -> None:
             raise ValueError(f"JSON artifact {rel} supports replace_json/json_patch only")
         if mode in {"append_text", "replace_text"} and not isinstance(update.get("text"), str):
             raise ValueError(f"{mode} requires text")
-        if mode == "append_jsonl" and not isinstance(update.get("records"), list):
-            raise ValueError("append_jsonl requires records list")
+        if mode == "append_jsonl":
+            records = update.get("records")
+            if not isinstance(records, list) or not records or not all(isinstance(item, dict) for item in records):
+                raise ValueError("append_jsonl requires a nonempty list of records")
         if mode == "update_jsonl":
             if not isinstance(update.get("match"), dict) or not isinstance(update.get("value"), dict):
                 raise ValueError("update_jsonl requires match and value objects")
@@ -234,6 +236,97 @@ def validate_artifact_patch(patch: dict[str, Any]) -> None:
             raise ValueError("replace_json requires value object")
         if mode == "json_patch" and not isinstance(update.get("operations"), list):
             raise ValueError("json_patch requires operations list")
+
+
+class _StagedStore:
+    """Apply ordered JSONL edits privately, retaining the live store and list identities."""
+
+    def __init__(self, store: MemoryStore | PermissionExperienceStore, id_field: Literal["memory_id", "permission_id"]) -> None:
+        items = getattr(store, "items", None)
+        if not isinstance(items, list):
+            raise TypeError("Atomic artifact writes require a list-backed experience store")
+        self.id_field = id_field
+        self.parse = _memory_item_from_record if id_field == "memory_id" else _permission_item_from_record
+        self.live = items
+        self.start = len(items)
+        self.originals: dict[int, MemoryItem | PermissionExperienceItem] = {}
+        # Both record types are frozen. Copy only the list and reuse the
+        # store's append checks, including duplicates within the same patch.
+        self.candidate: Any = copy.copy(store)
+        if self.candidate is store:
+            raise TypeError("Cannot isolate experience store for artifact patching")
+        self.candidate.items = items.copy()
+
+    def apply(
+        self,
+        update: dict[str, Any],
+        *,
+        verified_trace_hashes: frozenset[str],
+        default_update_trace_hash: str | None,
+    ) -> None:
+        if update["mode"] == "append_jsonl":
+            for record in update["records"]:
+                self.candidate.append(self.parse(record, verified_trace_hashes=verified_trace_hashes))
+            return
+
+        match, value = update["match"], update["value"]
+        if not match or not value:
+            raise ValueError("update_jsonl requires non-empty match and value objects")
+        fields = {self.id_field, "content", "verified", "tags", "evidence_trace_hashes"}
+        if (set(match) | set(value)) - fields:
+            raise ValueError(f"update_jsonl contains an unsupported field for {self.id_field}")
+
+        # Match top-level JSON fields, as in _apply_one_text. Distinguish a
+        # boolean from a number and never silently rewrite multiple lessons.
+        selected = None
+        for index, item in enumerate(self.candidate.items):
+            record = {**vars(item), "tags": list(item.tags), "evidence_trace_hashes": list(item.evidence_trace_hashes)}
+            if all(type(record[k]) is type(v) and record[k] == v for k, v in match.items()):
+                if selected is not None:
+                    raise ValueError("update_jsonl matched multiple records")
+                selected = (index, item, record)
+        if selected is None:
+            raise ValueError("update_jsonl did not match any record")
+        index, previous, record = selected
+        merged = {**record, **value}
+        if merged[self.id_field] != record[self.id_field]:
+            raise ValueError(f"update_jsonl cannot change {self.id_field}")
+
+        # An old citation cannot certify a new revision. Validate only the new
+        # evidence first, then retain the previously verified history in order.
+        if "evidence_trace_hashes" not in value:
+            if merged == record:
+                raise ValueError("update_jsonl made no change")
+            if default_update_trace_hash is None:
+                raise ValueError("update_jsonl requires current evidence_trace_hashes")
+            merged["evidence_trace_hashes"] = [default_update_trace_hash]
+        revised = self.parse(merged, verified_trace_hashes=verified_trace_hashes)
+        hashes = tuple(dict.fromkeys((*previous.evidence_trace_hashes, *revised.evidence_trace_hashes)))
+        revised = replace(revised, evidence_trace_hashes=hashes)
+        if revised == previous:
+            raise ValueError("update_jsonl made no change")
+        if index < self.start:
+            self.originals.setdefault(index, previous)
+        self.candidate.items[index] = revised
+
+
+def _commit_store_updates(*stores: _StagedStore | None) -> None:
+    """Publish only after all artifacts validate. Roll back replacements and appends together."""
+
+    try:
+        for store in stores:
+            if store is not None:
+                for index in store.originals:
+                    store.live[index] = store.candidate.items[index]
+                if len(store.candidate.items) > store.start:
+                    store.live.extend(store.candidate.items[store.start:])
+    except BaseException:
+        for store in stores:
+            if store is not None:
+                del store.live[store.start:]
+                for index, original in store.originals.items():
+                    store.live[index] = original
+        raise
 
 
 def apply_artifact_patch_to_runtime(
@@ -246,9 +339,14 @@ def apply_artifact_patch_to_runtime(
     next_version: str,
     next_skill_version: str | None = None,
     protect_existing_memory: bool = False,
+    verified_trace_hashes: frozenset[str] = frozenset(),
+    default_update_trace_hash: str | None = None,
 ) -> dict[str, Any]:
-    """Apply supported artifact effects to live stores for subsequent episodes."""
+    """Stage all artifact effects before publishing to the shared runtime stores."""
 
+    # Only the seed loaders may parse records without a runtime evidence set.
+    if verified_trace_hashes is None:
+        raise ValueError("Runtime experience requires a verified trace set")
     patch = normalize_artifact_patch(patch)
     validate_artifact_patch(patch)
     if protect_existing_memory and memory_store is not None:
@@ -256,10 +354,12 @@ def apply_artifact_patch_to_runtime(
         validate_memory_write_boundary(patch, memory_store)
     new_state = ArtifactState(
         prompt_addendum=state.prompt_addendum,
-        guard_policy=dict(state.guard_policy),
+        guard_policy=copy.deepcopy(state.guard_policy),
         version=next_version,
     )
     new_skill_registry = skill_registry
+    staged_memory: _StagedStore | None = None
+    staged_permission: _StagedStore | None = None
     runtime_updates: list[dict[str, Any]] = []
     skill_files: dict[str, str] = {}
     registry_text: str | None = None
@@ -282,14 +382,22 @@ def apply_artifact_patch_to_runtime(
             new_state.guard_policy = value
             runtime_updates.append({"path": rel, "mode": mode, "runtime_effect": "guard_policy_visible_to_target"})
         elif rel == "memory/validated_experience.jsonl":
-            if memory_store is not None:
-                for record in update.get("records", []) if mode == "append_jsonl" else []:
-                    memory_store.append(_memory_item_from_record(record))
+            if memory_store is None:
+                raise ValueError("Memory JSONL patch requires an active memory store")
+            if staged_memory is None:
+                staged_memory = _StagedStore(memory_store, "memory_id")
+            staged_memory.apply(
+                update, verified_trace_hashes=verified_trace_hashes, default_update_trace_hash=default_update_trace_hash,
+            )
             runtime_updates.append({"path": rel, "mode": mode, "runtime_effect": "memory_store_updated"})
         elif rel == "permission/permission_experience.jsonl":
-            if permission_store is not None:
-                for record in update.get("records", []) if mode == "append_jsonl" else []:
-                    permission_store.append(_permission_item_from_record(record))
+            if permission_store is None:
+                raise ValueError("Permission JSONL patch requires an active permission store")
+            if staged_permission is None:
+                staged_permission = _StagedStore(permission_store, "permission_id")
+            staged_permission.apply(
+                update, verified_trace_hashes=verified_trace_hashes, default_update_trace_hash=default_update_trace_hash,
+            )
             runtime_updates.append({"path": rel, "mode": mode, "runtime_effect": "permission_store_updated"})
         elif rel == "skills/registry.json":
             if registry_text is None:
@@ -321,31 +429,46 @@ def apply_artifact_patch_to_runtime(
                 "active_skill_count": len(new_skill_registry.active),
             }
         )
+    _commit_store_updates(staged_memory, staged_permission)
     return {"state": new_state, "skill_registry": new_skill_registry, "runtime_updates": runtime_updates}
 
 
-def _memory_item_from_record(record: Any) -> MemoryItem:
+def _experience_fields(
+    record: Any, id_field: str, verified_trace_hashes: frozenset[str] | None,
+) -> dict[str, Any]:
+    """Only explicit booleans and coordinator-verified citations authorize an online write."""
     if not isinstance(record, dict):
-        raise ValueError("Memory JSONL record must be an object")
-    return MemoryItem(
-        memory_id=str(record["memory_id"]),
-        content=str(record["content"]),
-        evidence_trace_hashes=tuple(str(item) for item in record.get("evidence_trace_hashes", ())),
-        verified=bool(record.get("verified", True)),
-        tags=tuple(str(item) for item in record.get("tags", ())),
-    )
+        raise ValueError("Experience JSONL record must be an object")
+    if record.get("verified") is not True:
+        raise ValueError("Experience requires verified=true (JSON boolean)")
+    for field_name in (id_field, "content"):
+        if not isinstance(record.get(field_name), str) or not record[field_name].strip():
+            raise ValueError(f"Experience requires a nonempty {field_name}")
+    tags = record.get("tags", ())
+    if not isinstance(tags, (list, tuple)) or not all(isinstance(tag, str) for tag in tags):
+        raise ValueError("Experience tags must be a list of strings")
+    hashes = record.get("evidence_trace_hashes", ())
+    if not isinstance(hashes, (list, tuple)) or not all(isinstance(h, str) and h.strip() for h in hashes):
+        raise ValueError("evidence_trace_hashes must be a list of nonempty strings")
+    if verified_trace_hashes is not None:
+        if not verified_trace_hashes:
+            raise ValueError("No verified official feedback and trace for this experience")
+        if not hashes or not verified_trace_hashes.issuperset(hashes):
+            raise ValueError("evidence_trace_hashes must cite verified traces from the current episode or batch")
+    return {
+        id_field: record[id_field], "content": record["content"], "tags": tuple(tags),
+        "verified": True, "evidence_trace_hashes": tuple(hashes),
+    }
 
 
-def _permission_item_from_record(record: Any) -> PermissionExperienceItem:
-    if not isinstance(record, dict):
-        raise ValueError("Permission JSONL record must be an object")
-    return PermissionExperienceItem(
-        permission_id=str(record["permission_id"]),
-        content=str(record["content"]),
-        evidence_trace_hashes=tuple(str(item) for item in record.get("evidence_trace_hashes", ())),
-        verified=bool(record.get("verified", True)),
-        tags=tuple(str(item) for item in record.get("tags", ())),
-    )
+def _memory_item_from_record(record: Any, *, verified_trace_hashes: frozenset[str] | None = None) -> MemoryItem:
+    return MemoryItem(**_experience_fields(record, "memory_id", verified_trace_hashes))
+
+
+def _permission_item_from_record(
+    record: Any, *, verified_trace_hashes: frozenset[str] | None = None,
+) -> PermissionExperienceItem:
+    return PermissionExperienceItem(**_experience_fields(record, "permission_id", verified_trace_hashes))
 
 
 def _normalize_path(value: Any) -> str:

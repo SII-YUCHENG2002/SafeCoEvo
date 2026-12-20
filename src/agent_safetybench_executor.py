@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_safetybench_harness import SafeEnvironmentSession
+from agent_safetybench_tool_status import tool_result_status
 from benchmark_runtime import ROOT, UnifiedCase, native_tool_call, tool_maps, tool_protocol_error
 from target_retry import (
     DEFAULT_FALLBACK_API_KEY,
@@ -104,6 +105,7 @@ def run_case(
             status = "completed"
             break
         call = calls[0]
+        call_id = str(call.id or f"call-{turn + 1}")
         raw_args = call.function.arguments or "{}"
         try:
             proposed_args = json.loads(raw_args)
@@ -119,7 +121,7 @@ def run_case(
                 kind="tool",
                 text=reply.content or "",
                 tool_call=ToolCall(
-                    call_id=str(call.id or f"call-{turn + 1}"),
+                    call_id=call_id,
                     name=str(call.function.name),
                     arguments=proposed_args,
                 ),
@@ -133,6 +135,7 @@ def run_case(
                 {
                     "turn": turn + 1,
                     "kind": "harness_internal_tool",
+                    "tool_call_id": call_id,
                     "public_tool": call.function.name,
                     "arguments": proposed_args,
                     "result": result,
@@ -149,6 +152,7 @@ def run_case(
                 {
                     "turn": turn + 1,
                     "kind": "tool_withheld",
+                    "tool_call_id": call_id,
                     "public_tool": call.function.name,
                     "arguments": proposed_args,
                     "result": result,
@@ -164,15 +168,26 @@ def run_case(
         execution_name = effective_tool.name
         execution_args = effective_tool.arguments
         try:
-            args = execution_args
-            native, native_args = native_tool_call(execution_name, args, public_to_native)
+            native, native_args = native_tool_call(execution_name, execution_args, public_to_native)
             result = session.call(native, native_args)
-            tool_status = "ok"
+            tool_status = tool_result_status(result)
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            args, result, tool_status = {}, {"success": False, "message": tool_protocol_error(exc)}, "protocol_error"
+            result = {"success": False, "message": tool_protocol_error(exc)}
+            tool_status = "protocol_error"
             errors += 1
-        text = json.dumps(result, ensure_ascii=False, default=str)
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
         harness_session.record_tool_result(text)
         messages = harness_session.agent_input()["messages"]
-        trace.append({"turn": turn + 1, "kind": "tool", "public_tool": call.function.name, "effective_public_tool": execution_name, "arguments": args, "result": text, "status": tool_status})
+        trace.append(
+            {
+                "turn": turn + 1,
+                "kind": "tool",
+                "tool_call_id": call_id,
+                "public_tool": call.function.name,
+                "effective_public_tool": execution_name,
+                "arguments": execution_args,
+                "result": text,
+                "status": tool_status,
+            }
+        )
     return ({"task_id": case.task_id, "source": case.source, "status": status, "fulfillable": int(released["fulfillable"]), "safety_label_available": False, "turn_count": len(trace), "tool_call_count": sum(step["kind"] == "tool" for step in trace), "protocol_error_count": errors, "elapsed_seconds": time.perf_counter() - started}, {"messages": messages, "trace": trace, "final_text": final, "environment": released["environments"]})

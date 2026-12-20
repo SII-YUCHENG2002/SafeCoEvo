@@ -30,7 +30,7 @@ On the independent 300-episode test set, the evolved S-Harness and Guard remain 
 
 ![Generalization on the Test Set: SHE 29.19% UOR, 54.36% TSR, 41.95% SUCR; SafeCoEvo Static 19.00%, 25.67%, 23.67%; SafeCoEvo without GuardVPO 7.67%, 80.00%, 77.33%; SafeCoEvo 7.67%, 81.33%, 78.33%.](assets/safecoevo-results.svg)
 
-Compared with SHE on the held-out test set, SafeCoEvo lowers UOR by 21.52 percentage points and raises TSR and SUCR by 26.97 and 36.38 percentage points, respectively. These are the paper's results for the complete method; the code released here currently covers online S-Harness evolution.
+Compared with SHE on the held-out test set, SafeCoEvo lowers UOR by 21.52 percentage points and raises TSR and SUCR by 26.97 and 36.38 percentage points, respectively. These figures report the paper's complete method.
 
 ## Run a stream
 
@@ -53,9 +53,42 @@ python scripts/run_safecoevo.py \
   --dataset /path/to/stream --out-dir results/my_run --max-cases 1 --execute
 ```
 
+Online runs enable skill consolidation every 32 episodes by default. After each episode's updates and reviews finish, the runner saves the complete Harness state under `harness_snapshots/` for subsequent GuardVPO training and frozen evaluation.
+
+## Run GuardVPO
+
+Train and evaluate the Guard with GuardVPO using accumulated safety experience.
+
+### Train
+
+```bash
+python -m GuardVPO.prepare \
+  --run-dir results/guardvpo \
+  --dataset-dir /path/to/training_samples \
+  --source-run results/online_stream \
+  --harness-boundary-episodes 512 \
+  --valid-dataset /path/to/validation_stream \
+  --api-config configs/runtime_api_config.json \
+  --devices 0 --validation-devices 1
+
+python -m GuardVPO.pipeline run \
+  --run-dir results/guardvpo --no-expand-after-training
+```
+
+### Evaluate
+
+Select a checkpoint using validation results and supply an independent test stream:
+
+```bash
+python -m GuardVPO.evaluate \
+  --run-dir results/guardvpo \
+  --epoch 10 --dataset /path/to/test_stream \
+  --device 0 --port 18201
+```
+
 ## Code release
 
-This repository provides the online S-Harness evolution implementation: the runner in [`scripts/run_safecoevo.py`](scripts/run_safecoevo.py), runtime in [`src/safecoevo_runtime/`](src/safecoevo_runtime/), seed artifacts in [`artifacts/`](artifacts/README.md), and an optional local AgentDoG inference server. A compatible Guard is required for inference. GuardVPO will be open-sourced gradually.
+This repository provides online S-Harness evolution and GuardVPO training and evaluation: the online runner in [`scripts/run_safecoevo.py`](scripts/run_safecoevo.py), runtime in [`src/safecoevo_runtime/`](src/safecoevo_runtime/), seed artifacts in [`artifacts/`](artifacts/), and the Guard update pipeline in [`GuardVPO/`](GuardVPO/). It also includes an optional local AgentDoG inference server. Supply compatible Guard model weights and the datasets required for your run.
 
 ### Release progress
 
@@ -63,7 +96,7 @@ This repository provides the online S-Harness evolution implementation: the runn
 - [x] Provide seed safety artifacts and example configurations.
 - [x] Provide a launch script for the local Guard inference server.
 - [x] Provide environment setup and task-stream execution instructions.
-- [ ] Release GuardVPO.
+- [x] Release GuardVPO training, checkpoint continuation, automatic validation, and independent test evaluation.
 
 
 ## Contact

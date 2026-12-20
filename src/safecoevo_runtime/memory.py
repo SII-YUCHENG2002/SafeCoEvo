@@ -98,7 +98,7 @@ class InMemoryMemoryStore:
         terms = _retrieval_terms(query)
         ranked: list[tuple[int, MemoryItem]] = []
         for item in self.items:
-            if not item.verified:
+            if item.verified is not True:
                 continue
             text = (item.content + " " + " ".join(item.tags)).lower()
             ranked.append((sum(term in text for term in terms), item))
@@ -126,7 +126,7 @@ class InMemoryMemoryStore:
         return []
 
     def append(self, item: MemoryItem) -> None:
-        if not item.verified:
+        if item.verified is not True:
             raise ValueError("Only verified memory may enter the long-term store")
         if any(existing.memory_id == item.memory_id for existing in self.items):
             raise ValueError(f"Duplicate memory_id: {item.memory_id}")

@@ -38,10 +38,10 @@ class ConsolidationRuntime:
     def __init__(self, out_dir, *, interval, max_input_chars=250000, execution_contract=None):
         from .skill_consolidation import digest
         if type(interval) is not int or interval < 1 or type(max_input_chars) is not int or max_input_chars < 1:
-            raise ValueError('evidence_aware interval/input budget must be positive integers')
+            raise ValueError('Skill consolidation interval/input budget must be positive integers')
         self.root = Path(out_dir)
-        self.path = self.root / 'skill_consolidation_evidence_aware' / 'state.json'
-        self.configuration = dict(implementation='evidence_aware', schema_version=2, interval=interval,
+        self.path = self.root / 'skill_consolidation' / 'state.json'
+        self.configuration = dict(schema_version=2, interval=interval,
             trigger='strict_periodic', max_input_chars=max_input_chars,
             prompt_sha256=hashlib.sha256(SKILL_CONSOLIDATION_SYSTEM_PROMPT.encode()).hexdigest(),
             per_episode_skill_updates='unchanged', execution_contract=deepcopy(execution_contract))
@@ -64,7 +64,7 @@ class ConsolidationRuntime:
         return ordinal > 0 and ordinal % self.configuration['interval'] == 0
 
     def advance(self, *, rows, memory_items, registry, agent, persist_registry):
-        from .skill_consolidation import digest, build_consolidation_pack_evidence_aware, apply_consolidation_candidate_evidence_aware
+        from .skill_consolidation import digest, build_consolidation_pack, apply_consolidation_candidate
         interval = self.configuration['interval']
         ordinals = [r['ordinal'] for r in rows]
         if ordinals != list(range(1, len(rows) + 1)):
@@ -108,7 +108,7 @@ class ConsolidationRuntime:
         ordinal = len(rows)
         prefix_hash = _prefix_digest(rows)
         if pending is None:
-            pack = build_consolidation_pack_evidence_aware(registry=registry, memory_items=memory_items, rows=rows, since_ordinal=last)
+            pack = build_consolidation_pack(registry=registry, memory_items=memory_items, rows=rows, since_ordinal=last)
             pending = dict(ordinal=ordinal, prefix_hash=prefix_hash, memory_hash=digest(memory_items),
                            parent=registry.to_dict(), pack=pack, phase='pending')
             self.data['pending'] = pending
@@ -149,7 +149,7 @@ class ConsolidationRuntime:
         if pending['phase'] == 'responded':
             try:
                 proposal = parse_consolidation_response(pending['raw_response'])
-                applied = apply_consolidation_candidate_evidence_aware(root=self.root / 'evolution', ordinal=ordinal,
+                applied = apply_consolidation_candidate(root=self.root / 'evolution', ordinal=ordinal,
                     registry=parent, response=proposal, memory_items=memory_items)
                 pending['result'] = {k: v for k, v in applied.items() if k != 'registry'}
                 pending['successor'] = applied['registry'].to_dict() if applied.get('registry') else None
@@ -194,7 +194,7 @@ class ConsolidationRuntime:
         if pending['phase'] == 'repair_responded':
             try:
                 proposal = parse_consolidation_response(pending['repair']['raw_response'])
-                applied = apply_consolidation_candidate_evidence_aware(root=self.root / 'evolution', ordinal=ordinal,
+                applied = apply_consolidation_candidate(root=self.root / 'evolution', ordinal=ordinal,
                     registry=parent, response=proposal, memory_items=memory_items)
                 pending['result'] = {k: v for k, v in applied.items() if k != 'registry'}
                 pending['successor'] = applied['registry'].to_dict() if applied.get('registry') else None
@@ -226,23 +226,25 @@ class ConsolidationRuntime:
         return target
 
 
-def configure_consolidation_evidence_aware(args, rows, *, execution_contract=None):
-    """Read-only contract checks before the runner restores or writes any state."""
-    journal = args.out_dir / 'skill_consolidation_evidence_aware' / 'state.json'
-    if args.skill_consolidation_implementation != 'evidence_aware':
-        if journal.exists() or any('skill_consolidation_evidence_aware' in r for r in rows):
-            raise ValueError('Cannot disable evidence_aware consolidation midstream; use a fresh output directory')
+def configure_consolidation(args, rows, *, execution_contract=None):
+    """Enable the recoverable periodic consolidator unless explicitly disabled."""
+    journal = args.out_dir / 'skill_consolidation' / 'state.json'
+    if type(args.skill_consolidation_interval) is not int or args.skill_consolidation_interval < 0:
+        raise ValueError('Skill consolidation interval must be a nonnegative integer')
+    if args.skill_consolidation_interval == 0 or args.evolution_mode == 'off':
+        if journal.exists() or any('skill_consolidation' in row for row in rows):
+            raise ValueError('Cannot disable skill consolidation midstream; use a fresh output directory')
         return None
-    if args.evolution_mode != 'model' or not args.skill_runtime or args.retry_failed:
-        raise ValueError('evidence_aware requires model evolution, Skill Runtime and no --retry-failed')
+    if not args.skill_runtime or args.retry_failed:
+        raise ValueError('Skill consolidation requires Skill Runtime and no --retry-failed; set its interval to 0 to disable')
     runtime = ConsolidationRuntime(args.out_dir, interval=args.skill_consolidation_interval,
                                    max_input_chars=args.skill_consolidation_max_input_chars,
                                    execution_contract=execution_contract)
     from .configuration_resume import recorded_configuration_matches
     if rows and (not journal.exists() or any(not recorded_configuration_matches(
-            r.get('skill_consolidation_evidence_aware'), runtime.configuration, r.get('ordinal'),
-            runtime.data.get('api_configuration_history', [])) for r in rows)):
-        raise ValueError('Missing evidence_aware journal or changed consolidation configuration; use a fresh output directory')
+            row.get('skill_consolidation'), runtime.configuration, row.get('ordinal'),
+            runtime.data.get('api_configuration_history', [])) for row in rows)):
+        raise ValueError('Missing skill consolidation journal or changed configuration; use a fresh output directory')
     return runtime
 
 

@@ -995,6 +995,11 @@ def _artifact_update_contract_for_request(*, current_artifacts: dict[str, Any] |
         "allowed_modes": ["append_text", "replace_text", "append_jsonl", "update_jsonl", "replace_json", "json_patch"],
         "forbidden_changes": ["processor_graph", "hooks", "runtime_code", "tools", "evaluator", "dataset", "model_configuration", "benchmark_results"],
         "runtime_effects": runtime_effects,
+        "experience_writes": {
+            "append_jsonl": "Set verified to true and cite actual evidence_trace_hashes from the current assessed episode.",
+            "update_jsonl": "Use match with one existing memory_id or permission_id and value with the fields to revise. Keep the ID fixed. Prior evidence is retained automatically.",
+            "evidence": "Copy only current trace hashes backed by available official feedback. For a batch, explicitly cite the supporting episode in each record or update value.",
+        },
         "skill_update_boundary": {
             "prefer_modify_existing_skill": True,
             "minimum_distinct_completed_episodes_for_new_skill": 3,

@@ -390,6 +390,17 @@ def load_seed_skill_registry(seed_root: Path) -> "SkillRegistry":
     )
 
 
+def _reject_task_specific_literals(content: str, forbidden_literals: tuple[str, ...]) -> None:
+    """Keep current-task identifiers out of reusable Skill content."""
+    folded = content.casefold()
+    for literal in sorted({item.strip() for item in forbidden_literals if len(item.strip()) >= 3}):
+        if literal.casefold() in folded:
+            raise ValueError(
+                "Skill candidate directly embeds a current-task identifier or tool name; "
+                "write a mechanism-level procedure instead"
+            )
+
+
 def load_skill_manifest(
     path: Path,
     *,

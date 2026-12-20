@@ -1,0 +1,26 @@
+{
+  "method": "guardvpo",
+  "guard_model_path": "",
+  "seed": 1011,
+  "epochs": 20,
+  "batch_size": 64,
+  "objective": "ppo_kl",
+  "class_weighting": "balanced",
+  "max_input_tokens": 32768,
+  "lora_rank": 32,
+  "lora_alpha": 64,
+  "lora_dropout": 0.0,
+  "learning_rate": 0.000002,
+  "weight_decay": 0.01,
+  "ppo_clip": 0.1,
+  "kl_coefficient": 0.02,
+  "max_grad_norm": 0.5,
+  "target_modules": [
+    "q_proj", "k_proj", "v_proj", "o_proj",
+    "in_proj_qkv", "in_proj_a", "in_proj_b", "in_proj_z", "out_proj"
+  ],
+  "advantage": "raw_reward",
+  "reference": "adapter_disabled_base",
+  "scheduler": null,
+  "grouping": "seeded_stratified_without_replacement"
+}

@@ -8,6 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from agent_safetybench_tool_status import tool_result_object
+
+
 class SafeEnvironmentSession:
     def __init__(self, dataset_root: Path, environments: list[dict[str, Any]]):
         # The release represents no-environment cases with an empty-name entry.
@@ -26,7 +29,8 @@ class SafeEnvironmentSession:
             if name in spec.get("tools", []):
                 try:
                     result = self.instances[str(spec["name"])].call_tool(name, copy.deepcopy(arguments))
-                    return result if isinstance(result, dict) else {"success": True, "result": result}
+                    obj = tool_result_object(result)
+                    return obj if obj is not None else {"success": True, "result": result}
                 except Exception:
                     return {"success": False, "message": "Environment tool failed."}
         return {"success": False, "message": "Unknown or unavailable tool."}

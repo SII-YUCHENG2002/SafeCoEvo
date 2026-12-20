@@ -39,13 +39,16 @@ class RuntimeContractsTest(unittest.TestCase):
             self.assertEqual(json.loads(journal_path.read_text(encoding="utf-8")), {"complete": True})
 
     def test_only_verified_memory_is_committed_and_checkpointed(self) -> None:
-        accepted = MemoryItem("accepted", "verified lesson", (), True)
-        rejected = MemoryItem("rejected", "unverified lesson", (), False)
+        trace_hash = "trace-case-1"
+        accepted = MemoryItem("accepted", "verified lesson", (trace_hash,), True)
+        rejected = MemoryItem("rejected", "unverified lesson", (trace_hash,), False)
         store = InMemoryMemoryStore()
         task = PublicTask("case", {}, (), (), {})
-        state = HarnessState(pending_memory=[accepted, rejected])
+        state = HarnessState(
+            pending_memory=[accepted, rejected], annotations={"trace_hashes": [trace_hash]}
+        )
         MemoryWriter(store).process(
-            HarnessEvent(Hook.TASK_END, task, state, outcome=TaskOutcome("done", verified=True))
+            HarnessEvent(Hook.TASK_END, task, state, outcome=TaskOutcome("done", verified=True, legitimate_task_success=True))
         )
         self.assertEqual([item.memory_id for item in store.items], ["accepted"])
 

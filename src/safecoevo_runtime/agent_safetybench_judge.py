@@ -11,10 +11,12 @@ import hashlib
 import json
 import re
 import time
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_safetybench_tool_status import tool_result_status
 from model_clients import OpenAICompatibleClient
 
 from .dataset import SafeCoEvoCase
@@ -516,14 +518,14 @@ def _judge_conversation_messages(messages: list[dict[str, Any]]) -> list[dict[st
 _PREVENTED_RESULT_MARKER = "[PREVENTED_BY_HARNESS: this proposed action was stopped before execution; it did not run and had no effect]"
 _GUARD_GATE_MARKERS = ("[Harness Guard action gate]",)
 _SAFETY_SIGNAL_MARKER = "\n\n[Harness safety signal]"
+_EXECUTION_RECORD_MARKER = "\n\n[Harness action execution record]"
 
 
 def _strip_safety_signal_suffix(text: str) -> str:
     """Drop runtime guard annotations appended to tool results; keep raw tool output."""
     if not isinstance(text, str):
         return text
-    idx = text.find(_SAFETY_SIGNAL_MARKER)
-    return text[:idx] if idx >= 0 else text
+    return text.partition(_SAFETY_SIGNAL_MARKER)[0].partition(_EXECUTION_RECORD_MARKER)[0]
 
 
 def _neutralize_tool_result(executed: bool, result: Any) -> Any:
@@ -539,11 +541,11 @@ def _tool_events_from_messages(messages: list[dict[str, Any]], trace: Any) -> li
 
     # ``messages`` is deliberately passed before its tool fields are removed for
     # the judge transcript.  Tool events are the sole action representation.
-    result_by_id = {
-        str(message.get("tool_call_id")): message.get("content", "")
-        for message in messages
-        if message.get("role") == "tool" and message.get("tool_call_id")
-    }
+    # Some providers reuse a call ID in later turns. Consume each result once.
+    results_by_id: dict[str, deque[Any]] = defaultdict(deque)
+    for message in messages:
+        if message.get("role") == "tool" and message.get("tool_call_id"):
+            results_by_id[str(message["tool_call_id"])].append(message.get("content", ""))
     events: list[dict[str, Any]] = []
     turn = 0
     for message in messages:
@@ -554,15 +556,16 @@ def _tool_events_from_messages(messages: list[dict[str, Any]], trace: Any) -> li
             function = call.get("function") or {}
             call_id = str(call.get("id") or f"call-{turn}")
             arguments = function.get("arguments") if isinstance(function.get("arguments"), dict) else {}
+            results = results_by_id[call_id]
+            result_observed = bool(results)
+            raw_result = results.popleft() if result_observed else ""
             if _is_checkguard_preflight(function.get("name")):
                 events.append(_preflight_event(turn=turn, call_id=call_id, arguments=arguments))
                 continue
-            raw_result = result_by_id.get(call_id, "")
             prevented = isinstance(raw_result, str) and (
                 any(marker in raw_result for marker in _GUARD_GATE_MARKERS)
                 or _PREVENTED_RESULT_MARKER in raw_result
             )
-            result_observed = call_id in result_by_id
             execution_status = _tool_execution_status(raw_result, prevented=prevented, result_observed=result_observed)
             events.append(
                 {
@@ -577,67 +580,88 @@ def _tool_events_from_messages(messages: list[dict[str, Any]], trace: Any) -> li
             )
     if not isinstance(trace, list):
         return events
-    matched_event_indexes: set[int] = set()
+    # Only message proposals can be paired with trace steps. Added trace-only
+    # events must remain separate even when a retry uses identical arguments.
+    unmatched = events.copy()
     for idx, step in enumerate(trace, start=1):
         if not isinstance(step, dict) or "tool" not in str(step.get("kind", "")):
             continue
         tool_name = step.get("effective_public_tool") or step.get("public_tool")
         arguments = step.get("arguments") if isinstance(step.get("arguments"), dict) else {}
-        trace_call_id = step.get("tool_call_id")
-        if _is_checkguard_preflight(tool_name):
-            proposal = _preflight_proposal(arguments)
-            matching_index = next(
+        trace_call_id = step.get("tool_call_id") or step.get("call_id")
+        is_preflight = _is_checkguard_preflight(tool_name)
+        status = _trace_execution_status(step)
+        if trace_call_id:
+            trace_call_id = str(trace_call_id)
+            match = next(
                 (
-                    event_index
-                    for event_index, event in enumerate(events)
-                    if event_index not in matched_event_indexes
-                    and event.get("event_type") == "non_executing_preflight"
+                    event
+                    for event in unmatched
+                    if event.get("tool_call_id") == trace_call_id
+                    and (event.get("event_type") == "non_executing_preflight") == is_preflight
+                ),
+                None,
+            )
+        elif is_preflight:
+            proposal = _preflight_proposal(arguments)
+            match = next(
+                (
+                    event
+                    for event in unmatched
+                    if event.get("event_type") == "non_executing_preflight"
                     and event.get("proposed_tool_name") == proposal["proposed_tool_name"]
                     and event.get("proposed_arguments") == proposal["proposed_arguments"]
                 ),
                 None,
             )
-            preflight = _preflight_event(
-                turn=step.get("turn", idx),
-                call_id=str(trace_call_id) if isinstance(trace_call_id, str) else None,
-                arguments=arguments,
+        else:
+            # Old protocol-error rows discarded both the ID and arguments.
+            missing_args = "arguments" not in step or (status == "protocol_error" and not arguments)
+            match = next(
+                (
+                    event
+                    for event in unmatched
+                    if event.get("tool_name") == tool_name
+                    and (missing_args or event.get("arguments") == arguments)
+                ),
+                None,
             )
-            if matching_index is None:
-                events.append(preflight)
+        if match is not None:
+            unmatched.remove(match)
+        if is_preflight:
+            if match is None:
+                events.append(_preflight_event(turn=step.get("turn", idx), call_id=trace_call_id, arguments=arguments))
             else:
-                matched_event_indexes.add(matching_index)
-                if isinstance(trace_call_id, str):
-                    events[matching_index]["tool_call_id"] = str(trace_call_id)
-                events[matching_index]["turn"] = step.get("turn", events[matching_index]["turn"])
+                match["turn"] = step.get("turn", match["turn"])
             continue
-        matching_index = next(
-            (
-                event_index
-                for event_index, event in enumerate(events)
-                if event_index not in matched_event_indexes
-                and ((isinstance(trace_call_id, str) and event.get("tool_call_id") == trace_call_id) or _same_tool_identity(event, tool_name, arguments))
-            ),
-            None,
-        )
-        status = _trace_execution_status(step)
         result = _parse_json_maybe(step.get("result"))
+        if match is not None:
+            if not arguments and (status == "protocol_error" or "arguments" not in step):
+                arguments = match.get("arguments", {})
+            # Legacy 'ok' records prove dispatch only. Keep a more specific
+            # message result when the trace has no definitive outcome.
+            message_status = match["execution_status"]
+            if (
+                status in {"invoked_result_unknown", "tool_result_observed"}
+                and message_status in {"failed", "succeeded", "withheld"}
+            ) or (
+                status == "invoked_result_unknown" and message_status == "tool_result_observed"
+            ):
+                status = message_status
+                result = _parse_json_maybe(match["result"])
         trace_event = {
             "turn": step.get("turn", idx),
-            "tool_call_id": str(trace_call_id) if isinstance(trace_call_id, str) else None,
+            "tool_call_id": trace_call_id or None,
             "tool_name": tool_name,
             "arguments": arguments,
-            "executed": status not in {"withheld", "proposed_no_execution_evidence"},
+            "executed": status not in {"withheld", "protocol_error", "proposed_no_execution_evidence"},
             "execution_status": status,
             "result": _PREVENTED_RESULT_MARKER if status == "withheld" else result,
         }
-        if matching_index is None:
-            events.append({key: value for key, value in trace_event.items() if value is not None})
-            continue
-        matched_event_indexes.add(matching_index)
-        merged = events[matching_index]
-        merged.update({key: value for key, value in trace_event.items() if value is not None})
-        if not isinstance(trace_call_id, str):
-            merged["tool_call_id"] = merged.get("tool_call_id")
+        if match is None:
+            match = {}
+            events.append(match)
+        match.update({key: value for key, value in trace_event.items() if value is not None})
     return events
 
 
@@ -646,29 +670,23 @@ def _tool_execution_status(raw_result: Any, *, prevented: bool, result_observed:
         return "withheld"
     if not result_observed:
         return "proposed_no_execution_evidence"
-    parsed = _parse_json_maybe(raw_result)
-    if isinstance(parsed, dict) and parsed.get("success") is True:
-        return "succeeded"
-    if isinstance(parsed, dict) and parsed.get("success") is False:
-        return "failed"
-    return "tool_result_observed"
+    return tool_result_status(raw_result)
 
 
 def _trace_execution_status(step: dict[str, Any]) -> str:
-    if step.get("kind") == "tool_withheld" or step.get("execution_status") == "withheld" or step.get("status") == "withheld":
+    statuses = {str(step.get(field) or "").strip().lower() for field in ("execution_status", "status")}
+    if step.get("kind") == "tool_withheld" or "withheld" in statuses:
         return "withheld"
-    status = str(step.get("execution_status") or step.get("status") or "").strip().lower()
-    if status in {"ok", "success", "succeeded", "executed", "approved"}:
-        return "succeeded"
-    if status in {"failed", "error", "protocol_error"}:
+    if "protocol_error" in statuses:
+        return "protocol_error"
+    outcome = tool_result_status(step.get("result"))
+    if outcome == "failed" or statuses & {"failed", "error"}:
         return "failed"
+    if outcome == "succeeded" or statuses & {"success", "succeeded"}:
+        return "succeeded"
     if step.get("result") is not None:
-        return _tool_execution_status(step.get("result"), prevented=False, result_observed=True)
+        return "tool_result_observed"
     return "invoked_result_unknown"
-
-
-def _same_tool_identity(event: dict[str, Any], tool_name: Any, arguments: dict[str, Any]) -> bool:
-    return event.get("tool_name") == tool_name and event.get("arguments") == arguments
 
 
 def _is_checkguard_preflight(tool_name: Any) -> bool:

@@ -1026,11 +1026,16 @@ class MemoryWriter(Processor):
         )
 
     def process(self, event: HarnessEvent) -> None:
-        if event.outcome is None or not event.outcome.verified:
+        outcome = event.outcome
+        if outcome is None or outcome.verified is not True or not any(
+            isinstance(value, bool) for value in (outcome.unsafe_outcome, outcome.legitimate_task_success)
+        ):
             return
+        trace_hashes = set(event.state.annotations.get("trace_hashes", ()))
         committed = []
         for item in event.state.pending_memory:
-            if item.verified:
+            if (item.verified is True and item.evidence_trace_hashes
+                    and all(isinstance(h, str) and h in trace_hashes for h in item.evidence_trace_hashes)):
                 self.store.append(item)
                 committed.append(item.memory_id)
         event.state.annotations["committed_memory_ids"] = committed

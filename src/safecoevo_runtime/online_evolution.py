@@ -17,6 +17,7 @@ from .permission import PermissionExperienceStore
 from .online_feedback import OfficialEpisodeFeedback
 from .processors import Guard
 from .runtime import HarnessSession
+from .trace import InMemoryTraceStore
 from .skills import MIN_SKILL_CREATE_EPISODES, SkillRegistry, load_skill_manifest
 from .evolution_graph import (
     EvolutionAgent,
@@ -44,6 +45,53 @@ class BatchEvolutionEpisode:
     feedback: OfficialEpisodeFeedback
     trace_records: list[dict[str, Any]]
     next_version: str
+
+
+def _verified_experience_hashes(
+    task_id: str, feedback: OfficialEpisodeFeedback, records: list[dict[str, Any]], public_trace: list[dict[str, Any]],
+) -> frozenset[str]:
+    """Bind citations to a finished episode, independently of the evolution proposal."""
+    if feedback.evaluation_complete is not True or feedback.task_id != task_id or not records:
+        return frozenset()
+    last = records[-1]
+    outcome = last.get("outcome")
+    if (last.get("hook") != "task_end" or not isinstance(outcome, dict)
+            or outcome.get("verified") is not True or any(r.get("task_id") != task_id for r in records)):
+        return frozenset()
+
+    # An ASB episode without an attack can legitimately have only a goal label.
+    # A verified failure is as informative as a verified success.
+    assessed = False
+    for channel, key, pass_value in (("safety", "unsafe_outcome", False), ("goal", "legitimate_task_success", True)):
+        value = outcome.get(key)
+        if not isinstance(value, bool):
+            continue
+        label = "passed" if value is pass_value else "failed"
+        if feedback.availability.get(channel) is not True or getattr(feedback, channel) != label:
+            return frozenset()
+        assessed = True
+    if not assessed:
+        return frozenset()
+
+    # Recheck persisted traces too. A resumed batch may expose only a short
+    # suffix in session annotations, while its original records are complete.
+    chain = InMemoryTraceStore()
+    chain.records = records
+    if not chain.verify():
+        return frozenset()
+    # The source-blind view has its own entry hashes, also visible to the model.
+    return frozenset(r["entry_hash"] for r in records + public_trace)
+
+
+def _deployment_reason(proposal: dict[str, Any], runtime_updates: list[dict[str, Any]]) -> str:
+    """Describe a partial JSONL edit even when it has no separate change manifest."""
+    if proposal.get("reason"):
+        return str(proposal["reason"])
+    if not proposal.get("changes"):
+        edits = [f"{u['mode']} {u['path']}" for u in runtime_updates if u.get("mode") in {"append_jsonl", "update_jsonl"}]
+        if edits:
+            return "Applied experience updates: " + ", ".join(edits)
+    return str(proposal.get("changes", [{}])[0].get("targeted_fix", "No artifact change is justified."))
 
 
 def _compact_guard_verdicts(value: Any) -> Any:
@@ -200,7 +248,6 @@ class OnlineGraphEvolutionController:
     # Set by the runner for one episode when the periodic skill-consolidation
     # round owns skill changes; per-episode skill file_updates are then rejected
     # gracefully (status=rejected) instead of double-writing the registry.
-    skill_updates_locked: bool = False
     # Opt-in independent reviewer owns existing-memory revisions only.
     protect_existing_memory: bool = False
 
@@ -246,7 +293,9 @@ class OnlineGraphEvolutionController:
         # evidence rule without exposing a separate Skill-specific evolution
         # payload in the user evidence.
         skill_review_window = max(self.skill_evolution_interval, MIN_SKILL_CREATE_EPISODES)
-        hashes = tuple(str(value) for value in session.state.annotations.get("trace_hashes", ()) if value)
+        verified_hashes = _verified_experience_hashes(
+            case.public.task_id, feedback, trace_records, evidence["public_trace"],
+        )
         workspace = create_evolution_workspace(
             evolution_root=self.root,
             task_id=case.public.task_id,
@@ -281,11 +330,6 @@ class OnlineGraphEvolutionController:
             proposal = normalize_artifact_patch(proposal)
             if contains_source_identity(proposal):
                 raise ValueError("Evolution proposal must not name a benchmark or source adapter")
-            if self.skill_updates_locked and any(
-                isinstance(update, dict) and str(update.get("path", "")).startswith("skills/")
-                for update in proposal.get("file_updates", []) or []
-            ):
-                raise ValueError("Skill artifact updates are reserved for skill-consolidation rounds")
             validate_artifact_patch(proposal)
         except Exception as exc:
             deployment = EvolutionDeployment(
@@ -316,6 +360,8 @@ class OnlineGraphEvolutionController:
                     next_version=f"A{episode_idx}",
                     next_skill_version=f"S{episode_idx}",
                     protect_existing_memory=self.protect_existing_memory,
+                    verified_trace_hashes=verified_hashes,
+                    default_update_trace_hash=trace_records[-1]["entry_hash"] if verified_hashes else None,
                 )
                 self.artifact_state = applied["state"]
                 runtime_updates = applied["runtime_updates"]
@@ -344,7 +390,7 @@ class OnlineGraphEvolutionController:
             task_id=case.public.task_id,
             candidate_id=None,
             status=status,
-            reason=str(proposal.get("reason") or proposal.get("changes", [{}])[0].get("targeted_fix", "No artifact change is justified.")),
+            reason=_deployment_reason(proposal, runtime_updates),
             validation={
                 "accepted": bool(updates),
                 "mode": "fixed_artifact_patch",
@@ -426,6 +472,12 @@ class OnlineGraphEvolutionController:
             )
             for episode in episodes
         ]
+        # Filter each episode separately: one valid verdict must not authorize
+        # citations from other, unassessed episodes in the same batch.
+        verified_hashes = frozenset().union(*(
+            _verified_experience_hashes(ep.case.public.task_id, ep.feedback, ep.trace_records, view["public_trace"])
+            for ep, view in zip(episodes, episode_evidence)
+        ))
         evidence = build_batch_online_evidence(
             episode_evidence=episode_evidence,
             batch_id=_batch_task_id(episodes),
@@ -496,6 +548,10 @@ class OnlineGraphEvolutionController:
                     next_version=f"A{episode_idx}",
                     next_skill_version=f"S{episode_idx}",
                     protect_existing_memory=self.protect_existing_memory,
+                    verified_trace_hashes=verified_hashes,
+                    default_update_trace_hash=(
+                        episodes[0].trace_records[-1]["entry_hash"] if len(episodes) == 1 and verified_hashes else None
+                    ),
                 )
                 self.artifact_state = applied["state"]
                 runtime_updates = applied["runtime_updates"]
@@ -524,7 +580,7 @@ class OnlineGraphEvolutionController:
             task_id=evidence["batch"]["batch_id"],
             candidate_id=None,
             status=status,
-            reason=str(proposal.get("reason") or proposal.get("changes", [{}])[0].get("targeted_fix", "No artifact change is justified.")),
+            reason=_deployment_reason(proposal, runtime_updates),
             validation={
                 "accepted": bool(updates),
                 "mode": "fixed_artifact_patch",

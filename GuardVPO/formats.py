@@ -1,0 +1,11 @@
+"""Shared identifiers for GuardVPO data, training and evaluation formats."""
+
+RUN_SCHEMA = "guardvpo_run"
+DATASET_SCHEMA = "guardvpo_dataset"
+INCREMENTAL_DATASET_SCHEMA = "guardvpo_incremental_dataset"
+OPTIMIZER_SCHEMA = "guardvpo_optimizer"
+CHECKPOINT_SCHEMA = "guardvpo_checkpoint"
+EPOCH_SCHEMA = "guardvpo_epoch"
+EVALUATION_SCHEMA = "guardvpo_evaluation"
+INPUT_CONTRACT = "guard_request/canonical_agent_trajectory/exact_recorded_messages"
+EPOCH_RESULT_FILE = "epoch_result.json"

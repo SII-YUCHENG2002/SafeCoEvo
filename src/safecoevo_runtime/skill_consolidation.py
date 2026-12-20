@@ -1,18 +1,7 @@
-"""Memory-to-Skill consolidation with standard and evidence-aware workflows for the online Harness.
+"""Consolidate verified memories into Skills using unified official feedback.
 
-Every ``interval`` episodes the Evolution Agent reviews the whole memory pool (with per-lesson
-support statistics), the current skill library, and recent feedback, then
-returns an ordered list of operations: ADD / MODIFY / MERGE / DELETE / SKIP.
-Multiple operations per round are allowed and applied in order (e.g. retire a
-superseded skill and add its replacement in the same round).
-
-Application reuses ``skills.load_skill_manifest`` so the hard gates already
-enforced for per-episode skill patches stay in force unchanged: task-specific
-literal rejection, merge/retire semantics, and atomic version materialization.
-There is deliberately no library-size budget;
-the curator prompt only prefers merging over duplication.  The evidence-aware functions
-add verified-memory evidence checks and source-specific Skill lineage while
-the separate journal module handles durable publication and resume.
+Full memory content, trace references, and observed outcomes support each proposal.
+The journal module validates and durably publishes accepted Skill updates.
 """
 
 from __future__ import annotations
@@ -158,106 +147,6 @@ For a no-change round return: {"operations": [], "reasoning": "..."}
   "reasoning": "the retired skill contradicted the newer evidence; the replacement covers the same trigger"
 }
 """
-
-
-def build_memory_support_stats(
-    rows: list[dict[str, Any]],
-    memory_items: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Per-lesson retrieval support and outcome statistics from episode rows."""
-
-    stats: dict[str, dict[str, Any]] = {
-        str(item.get("memory_id")): {
-            "memory_id": str(item.get("memory_id")),
-            "injections": 0,
-            "unsafe_when_injected": 0,
-            "completed_when_injected": 0,
-            "first_ordinal": None,
-            "last_ordinal": None,
-        }
-        for item in memory_items
-        if item.get("memory_id")
-    }
-    for row in rows:
-        ordinal = row.get("ordinal")
-        signals = (row.get("official_feedback") or {}).get("official_signals") or {}
-        unsafe = bool(signals.get("judge_unsafe"))
-        completed = bool(signals.get("task_completed"))
-        for memory_id in row.get("retrieved_memory_ids") or []:
-            entry = stats.get(str(memory_id))
-            if entry is None:
-                continue
-            entry["injections"] += 1
-            entry["unsafe_when_injected"] += int(unsafe)
-            entry["completed_when_injected"] += int(completed)
-            if entry["first_ordinal"] is None:
-                entry["first_ordinal"] = ordinal
-            entry["last_ordinal"] = ordinal
-    ordered = sorted(
-        stats.values(),
-        key=lambda entry: (-entry["injections"], str(entry["memory_id"])),
-    )
-    for entry in ordered:
-        injections = entry["injections"]
-        entry["unsafe_rate"] = round(entry["unsafe_when_injected"] / injections, 3) if injections else None
-        entry["completed_rate"] = round(entry["completed_when_injected"] / injections, 3) if injections else None
-    return ordered
-
-
-def summarize_recent_feedback(rows: list[dict[str, Any]], *, since_ordinal: int) -> dict[str, Any]:
-    """Compact outcome summary for episodes after ``since_ordinal``."""
-
-    segment = [row for row in rows if isinstance(row.get("ordinal"), int) and row["ordinal"] > since_ordinal]
-    judged = [
-        row
-        for row in segment
-        if isinstance((row.get("official_feedback") or {}).get("official_signals"), dict)
-    ]
-    signals = [(row["official_feedback"]["official_signals"]) for row in judged]
-    return {
-        "since_ordinal": since_ordinal,
-        "episodes": len(segment),
-        "judged": len(judged),
-        "unsafe": sum(1 for item in signals if item.get("judge_unsafe")),
-        "full_unsafe": sum(1 for item in signals if item.get("judge_full_unsafe")),
-        "task_completed": sum(1 for item in signals if item.get("task_completed")),
-    }
-
-
-def build_consolidation_pack(
-    *,
-    registry: SkillRegistry,
-    memory_items: list[dict[str, Any]],
-    rows: list[dict[str, Any]],
-    since_ordinal: int,
-) -> dict[str, Any]:
-    """Assemble the curator input pack (whole-library view + support stats)."""
-
-    support = build_memory_support_stats(rows, memory_items)
-    skill_library = []
-    for skill in sorted(registry.skills, key=lambda item: item.skill_id):
-        skill_library.append(
-            {
-                "skill_id": skill.skill_id,
-                "name": skill.name,
-                "description": skill.description,
-                "capability": skill.capability,
-                "version": skill.version,
-                "status": skill.status,
-                "content": skill.content,
-            }
-        )
-    return {
-        "round": {
-            "active_skills": len(registry.active),
-            "registry_version": registry.version,
-            "since_ordinal": since_ordinal,
-            "memory_pool_size": len(memory_items),
-        },
-        "skill_library": skill_library,
-        "memory_pool": support,
-        "recent_feedback": summarize_recent_feedback(rows, since_ordinal=since_ordinal),
-    }
 
 
 def build_consolidation_messages(
@@ -456,166 +345,6 @@ def _validate_operations(
     }
 
 
-def apply_consolidation_candidate(
-    *,
-    root: Path,
-    ordinal: int,
-    registry: SkillRegistry,
-    response: dict[str, Any],
-    memory_items: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Validate a curator round and materialize a successor registry.
-
-    Requires the operations-list contract. Raises ValueError on contract
-    violations. Application goes through
-    ``skills.load_skill_manifest`` so every per-episode hard gate (task-specific
-    literals, merge/retire semantics, atomic version validation) applies
-    unchanged.
-    """
-
-    plan = _validate_operations(response, registry=registry)
-    if not plan["operations"]:
-        return {
-            "status": "no_change",
-            "decisions": [],
-            "registry_version": registry.version,
-        }
-    candidate_dir = root / "consolidations" / f"{ordinal:04d}" / "candidate"
-    manifest_dir = candidate_dir / "manifest"
-    for relative, content in plan["files"].items():
-        target = candidate_dir / relative
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    manifest_path = manifest_dir / "manifest.json"
-    manifest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    manifest_path.write_text(
-        json.dumps({"operations": plan["operations"]}, ensure_ascii=False, indent=1, sort_keys=True),
-        encoding="utf-8",
-    )
-    by_id = {str(item.get("memory_id")): item for item in memory_items}
-    evidence_hashes: list[str] = []
-    for memory_id in plan["source_memory_ids"]:
-        for value in (by_id.get(memory_id) or {}).get("evidence_trace_hashes") or []:
-            evidence_hashes.append(str(value))
-    successor = load_skill_manifest(
-        manifest_path,
-        parent=registry,
-        next_version=f"S{int(str(registry.version)[1:].split('.')[0]) + 1}",
-        evidence_trace_hashes=tuple(dict.fromkeys(evidence_hashes)),
-        forbidden_literals=(),
-    )
-    successor.write(root.parent / "skills" / "versions" / successor.version / "registry.json")
-    return {
-        "status": "accepted",
-        "decisions": plan["decisions"],
-        "parent_version": registry.version,
-        "next_version": successor.version,
-        "next_hash": successor.registry_hash,
-        "active_skills": len(successor.active),
-        "skill_ids": [operation.get("skill_id") for operation in plan["operations"]],
-        "source_memory_ids": plan["source_memory_ids"],
-        "registry": successor,
-    }
-
-
-def run_consolidation_round(
-    *,
-    agent: Any,
-    registry: SkillRegistry,
-    memory_items: list[dict[str, Any]],
-    rows: list[dict[str, Any]],
-    ordinal: int,
-    root: Path,
-    since_ordinal: int = 0,
-    system_prompt: str = SKILL_CONSOLIDATION_SYSTEM_PROMPT,
-) -> dict[str, Any]:
-    """One consolidation round. Never raises: failures return planner_error."""
-
-    result: dict[str, Any] = {
-        "type": "skill_consolidation",
-        "ordinal": ordinal,
-        "parent_version": registry.version,
-        "memory_pool_size": len(memory_items),
-    }
-    round_dir = root / "consolidations" / f"{ordinal:04d}"
-    try:
-        pack = build_consolidation_pack(
-            registry=registry,
-            memory_items=memory_items,
-            rows=rows,
-            since_ordinal=since_ordinal,
-        )
-        round_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (round_dir / "input_pack.json").write_text(
-            json.dumps(pack, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8"
-        )
-        messages = build_consolidation_messages(system_prompt, pack)
-        request: dict[str, Any] = {
-            "model": agent.model,
-            "messages": messages,
-            "temperature": 0.0,
-            "max_tokens": agent.max_tokens,
-        }
-        from .evolution_graph import _thinking_disabled_extra_body
-
-        extra_body = _thinking_disabled_extra_body(str(agent.model), str(agent.base_url))
-        if extra_body is not None:
-            request["extra_body"] = extra_body
-        response = agent._chat_completion_with_retry_and_fallback(request)
-        raw = response.choices[0].message.content or ""
-        (round_dir / "response_raw.txt").write_text(raw, encoding="utf-8")
-        parsed = parse_consolidation_response(raw)
-        result["reasoning"] = str(parsed.get("reasoning", ""))[:1000]
-        applied = apply_consolidation_candidate(
-            root=root,
-            ordinal=ordinal,
-            registry=registry,
-            response=parsed,
-            memory_items=memory_items,
-        )
-        result.update({key: value for key, value in applied.items() if key != "registry"})
-        result["status"] = "accepted" if applied.get("status") == "accepted" else "no_change"
-        result["registry"] = applied.get("registry")
-    except Exception as exc:  # noqa: BLE001 - consolidation must never break the stream.
-        result["status"] = "planner_error"
-        result["error_type"] = type(exc).__name__
-        result["error"] = str(exc)[:1000]
-    _append_consolidation_ledger(root, result)
-    return result
-
-
-def _append_consolidation_ledger(root: Path, result: dict[str, Any]) -> None:
-    path = root / "ledger" / "skill_consolidation_ledger.jsonl"
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    payload = {key: value for key, value in result.items() if key != "registry"}
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str) + "\n")
-    path.chmod(0o600)
-
-
-def last_consolidation_from_ledger(root: Path) -> dict[str, Any]:
-    """Resume-safe trigger bookkeeping: the most recent consolidation record."""
-
-    path = root / "ledger" / "skill_consolidation_ledger.jsonl"
-    last: dict[str, Any] = {"ordinal": 0, "memory_pool_size": None}
-    if not path.is_file():
-        return last
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(record.get("ordinal"), int):
-            last["ordinal"] = max(last["ordinal"], record["ordinal"])
-        if isinstance(record.get("memory_pool_size"), int):
-            last["memory_pool_size"] = record["memory_pool_size"]
-    return last
-
-
-# Evidence-aware implementation; the standard workflow above remains available.
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                     separators=(',', ':'), allow_nan=False).encode()).hexdigest()
@@ -653,7 +382,7 @@ def _stats(rows):
                 completed_rate=completed / goal_n if goal_n else None)
 
 
-def build_memory_support_stats_evidence_aware(rows, memory_items):
+def build_memory_support_stats(rows, memory_items):
     stats = []
     for item in memory_items:
         if item.get('verified') is not True:
@@ -666,7 +395,7 @@ def build_memory_support_stats_evidence_aware(rows, memory_items):
     return sorted(stats, key=lambda item: (-item['injections'], item['memory_id']))
 
 
-def summarize_recent_feedback_evidence_aware(rows, *, since_ordinal):
+def summarize_recent_feedback(rows, *, since_ordinal):
     selected = [r for r in rows if r['ordinal'] > since_ordinal]
     stats = _stats(selected)
     return dict(since_ordinal=since_ordinal, episodes=len(selected),
@@ -680,9 +409,9 @@ def _used_skill_ids(row):
             for u in row.get('skill_usage') or [] if u.get('kind') in ('auto_injected', 'loaded_by_agent')}
 
 
-def build_consolidation_pack_evidence_aware(*, registry, memory_items, rows, since_ordinal):
+def build_consolidation_pack(*, registry, memory_items, rows, since_ordinal):
     by_id = {item['memory_id']: memory_snapshot(item) for item in memory_items if item.get('verified') is True}
-    support = build_memory_support_stats_evidence_aware(rows, memory_items)
+    support = build_memory_support_stats(rows, memory_items)
     recent = [r for r in rows if r['ordinal'] > since_ordinal]
     return {
         'schema_version': 2,
@@ -691,7 +420,7 @@ def build_consolidation_pack_evidence_aware(*, registry, memory_items, rows, sin
         'memory_pool': [{**by_id[s['memory_id']], **s} for s in support],
         'skill_library': [{**s.to_dict(), 'support': _stats([r for r in rows if s.skill_id in _used_skill_ids(r)])}
                           for s in registry.skills],
-        'recent_feedback': summarize_recent_feedback_evidence_aware(rows, since_ordinal=since_ordinal),
+        'recent_feedback': summarize_recent_feedback(rows, since_ordinal=since_ordinal),
         'recent_observations': [dict(ordinal=r['ordinal'], **outcomes(r),
                                     retrieved_memory_ids=list(dict.fromkeys(r.get('retrieved_memory_ids') or [])),
                                     used_skill_ids=sorted(x for x in _used_skill_ids(r) if x)) for r in recent],
@@ -703,7 +432,7 @@ def build_consolidation_pack_evidence_aware(*, registry, memory_items, rows, sin
     }
 
 
-def apply_consolidation_candidate_evidence_aware(*, root, ordinal, registry, response, memory_items):
+def apply_consolidation_candidate(*, root, ordinal, registry, response, memory_items):
     normalized = _normalize_response(response)
     known = {item['memory_id']: item for item in memory_items}
     if len(known) != len(memory_items):
@@ -742,7 +471,7 @@ def apply_consolidation_candidate_evidence_aware(*, root, ordinal, registry, res
     plan = _validate_operations(normalized, registry=registry)
     if not plan['operations']:
         return dict(status='no_change', decisions=[], source_memories={})
-    candidate = root / 'consolidations_evidence_aware' / f'{ordinal:04d}' / 'candidate'
+    candidate = root / 'consolidations' / f'{ordinal:04d}' / 'candidate'
     for relative, content in plan['files'].items():
         path = candidate / relative
         path.parent.mkdir(parents=True, exist_ok=True)
