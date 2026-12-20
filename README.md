@@ -4,6 +4,8 @@
 
 <h1 align="center">SafeCoEvo: Co-Evolving Safety Harnesses<br>and Guards for LLM Agents at Test-Time</h1>
 
+<p align="center"><strong>ICLR 2027</strong></p>
+
 LLM agents encounter new tasks and safety risks throughout deployment, but execution outcomes and safety feedback become available only after each task. **SafeCoEvo** studies continual test-time safety adaptation: a fixed task-performing agent uses experience from completed tasks to improve the external safety system for future, unseen tasks.
 
 SafeCoEvo co-evolves an external Safety Harness and Guard at two timescales. **S-Harness** rapidly turns recent trajectories and feedback into reusable Safety Prompt, Validated Memory, Safety Skills, Permission Policy, and Guard Policy artifacts. **GuardVPO** periodically learns from accumulated event-level safety experience to strengthen the Guard's context-dependent risk judgments. Together, these updates aim to improve agent safety and task success during continual deployment.
